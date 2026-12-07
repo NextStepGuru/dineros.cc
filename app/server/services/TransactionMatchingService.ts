@@ -94,6 +94,7 @@ class TransactionMatchingService {
         },
         plaidId: null,
         isBalanceEntry: false,
+        splitGroupId: null,
       },
     });
 
@@ -123,6 +124,7 @@ class TransactionMatchingService {
         },
         plaidId: null,
         isBalanceEntry: false,
+        splitGroupId: null,
       },
     });
 
@@ -173,6 +175,7 @@ class TransactionMatchingService {
         reoccurrenceId,
         plaidId: null,
         isBalanceEntry: false,
+        splitGroupId: null,
         createdAt: {
           gte: daysBefore,
           lte: daysAfter,
@@ -407,6 +410,11 @@ class TransactionMatchingService {
 
   /**
    * Updates an existing transaction with Plaid data
+   *
+   * A matched entry is an actual bank transaction, so it stops being a
+   * projected/future occurrence (isProjected: false) the moment Plaid claims it.
+   * When the user split the entry, amountLocked protects the restructured
+   * amount and date from being overwritten by the sync.
    */
   async updateExistingTransaction(
     existingEntry: RegisterEntry,
@@ -426,15 +434,21 @@ class TransactionMatchingService {
       plaidId: transaction.transaction_id,
       plaidJson: JSON.parse(JSON.stringify(transaction)),
       isPending,
-      amount: formattedAmount,
+      isProjected: false,
+      isMatched: true,
       hasBalanceReCalc: true,
     };
 
+    if (!existingEntry.amountLocked) {
+      updateData.amount = formattedAmount;
+    }
+
     if (
-      matchType === "fuzzy" ||
-      matchType === "reoccurrence" ||
-      matchType === "ai" ||
-      pendingStateChanged
+      !existingEntry.amountLocked &&
+      (matchType === "fuzzy" ||
+        matchType === "reoccurrence" ||
+        matchType === "ai" ||
+        pendingStateChanged)
     ) {
       updateData.createdAt = dateTimeService.toDate(
         dateTimeService.parseInput(transaction.date),
@@ -463,18 +477,41 @@ class TransactionMatchingService {
 
   /**
    * Remove register entries by Plaid transaction IDs (for Transactions Sync "removed").
+   * Split parts left behind by a removed Plaid entry are removed with it.
    */
   async removePlaidTransactions(
     accountRegisterId: number,
     plaidTransactionIds: string[],
   ): Promise<number> {
     if (plaidTransactionIds.length === 0) return 0;
+    const removedEntries = await this.db.registerEntry.findMany({
+      where: {
+        accountRegisterId,
+        plaidId: { in: plaidTransactionIds },
+      },
+      select: { splitGroupId: true },
+    });
+    const splitGroupIds = removedEntries
+      .map((entry) => entry.splitGroupId)
+      .filter((id): id is string => id != null);
+
     const result = await this.db.registerEntry.deleteMany({
       where: {
         accountRegisterId,
         plaidId: { in: plaidTransactionIds },
       },
     });
+
+    for (const splitGroupId of splitGroupIds) {
+      await this.db.registerEntry.deleteMany({
+        where: {
+          accountRegisterId,
+          splitGroupId,
+          plaidId: null,
+        },
+      });
+    }
+
     return result.count;
   }
 }

@@ -48,6 +48,9 @@ vi.mock("~/server/services/forecast", () => ({
       toDate: () => new Date("2024-01-17T00:00:00.000Z"),
       toISOString: () => "2024-01-17T00:00:00.000Z",
     })),
+    parseInput: vi.fn((value: unknown) => ({
+      toDate: () => new Date(value as string),
+    })),
     toDate: vi.fn((value: unknown) => new Date(value as string)),
     isSameOrBefore: vi.fn(() => true),
   },
@@ -64,6 +67,12 @@ vi.mock("~/schema/zod", () => ({
     parse: vi.fn((value: unknown) => value),
   },
   registerEntryMergeAuditSchema: {
+    parse: vi.fn((value: unknown) => value),
+  },
+  registerEntrySplitSchema: {
+    parse: vi.fn((value: unknown) => value),
+  },
+  registerEntryUnsplitSchema: {
     parse: vi.fn((value: unknown) => value),
   },
 }));
@@ -1378,6 +1387,478 @@ describe("Register Entry API Endpoints", () => {
 
       await expect(mergeAuditsHandler(mockEvent)).rejects.toThrow(
         "HTTP 400: User does not have permission to view this register",
+      );
+    });
+  });
+
+  describe("POST /api/register-entry-split", () => {
+    let registerEntrySplitHandler: any;
+
+    beforeEach(async () => {
+      const module = await import("../register-entry-split.post");
+      registerEntrySplitHandler = module.default;
+    });
+
+    function mockPlaidEntry(overrides: Record<string, unknown> = {}) {
+      return {
+        id: "entry-plaid",
+        accountRegisterId: 1,
+        description: "AT&T Wireless",
+        amount: -51.95,
+        balance: 1000,
+        plaidId: "txn-1",
+        splitGroupId: null,
+        isBalanceEntry: false,
+        isProjected: false,
+        isPending: false,
+        isCleared: false,
+        isReconciled: false,
+        typeId: 8,
+        categoryId: "cat-1",
+        createdAt: new Date("2024-01-15T00:00:00.000Z"),
+        register: { accountId: "account-123" },
+        ...overrides,
+      };
+    }
+
+    it("splits a Plaid-matched entry into a parent and child entries", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [
+          { amount: -40 },
+          { amount: -11.95, description: "Insurance line", categoryId: "cat-9" },
+        ],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+      const { addRecalculateJob } = await import(
+        "~/server/clients/queuesClient"
+      );
+      const { createId } = await import("@paralleldrive/cuid2");
+      const { registerEntrySchema } = await import("~/schema/zod");
+
+      const entry = mockPlaidEntry();
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(entry);
+      prisma.$transaction.mockImplementation(async (cb: any) => cb(prisma));
+      prisma.registerEntry.update.mockResolvedValue({
+        ...entry,
+        amount: -40,
+      });
+      prisma.registerEntry.create.mockImplementation(async ({ data }: any) => ({
+        id: "child-1",
+        ...data,
+      }));
+      (registerEntrySchema.parse as any).mockImplementation((v: unknown) => v);
+      (createId as any).mockReturnValue("split-group-1");
+
+      const result = await registerEntrySplitHandler(mockEvent);
+
+      expect(createId).toHaveBeenCalled();
+      expect(prisma.registerEntry.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: "entry-plaid" },
+          data: expect.objectContaining({
+            amount: -40,
+            amountLocked: true,
+            splitGroupId: "split-group-1",
+            categoryLocked: true,
+            categorySource: "user",
+            hasBalanceReCalc: true,
+          }),
+        }),
+      );
+      expect(prisma.registerEntry.create).toHaveBeenCalledTimes(1);
+      expect(prisma.registerEntry.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          accountRegisterId: 1,
+          description: "Insurance line",
+          amount: -11.95,
+          balance: 0,
+          createdAt: entry.createdAt,
+          typeId: 8,
+          categoryId: "cat-9",
+          categoryLocked: true,
+          categorySource: "user",
+          isManualEntry: true,
+          isProjected: false,
+          splitGroupId: "split-group-1",
+          hasBalanceReCalc: true,
+        }),
+      });
+      expect(addRecalculateJob).toHaveBeenCalledWith({
+        accountId: "account-123",
+      });
+      expect(result.splitGroupId).toBe("split-group-1");
+      expect(result.childEntries).toHaveLength(1);
+    });
+
+    it("falls back to the parent description and category when a part omits them", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      const entry = mockPlaidEntry();
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(entry);
+      prisma.$transaction.mockImplementation(async (cb: any) => cb(prisma));
+      prisma.registerEntry.update.mockResolvedValue(entry);
+      prisma.registerEntry.create.mockResolvedValue({ id: "child-1" });
+
+      await registerEntrySplitHandler(mockEvent);
+
+      expect(prisma.registerEntry.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ description: "AT&T Wireless" }),
+        }),
+      );
+      expect(prisma.registerEntry.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ description: "AT&T Wireless" }),
+      });
+    });
+
+    it("rejects parts that do not sum to the transaction amount", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -10 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(mockPlaidEntry());
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400",
+      );
+      expect(prisma.registerEntry.update).not.toHaveBeenCalled();
+      expect(prisma.registerEntry.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects entries that are not Plaid-matched", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(
+        mockPlaidEntry({ plaidId: null }),
+      );
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: Only Plaid-matched transactions can be split",
+      );
+    });
+
+    it("rejects projected entries", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(
+        mockPlaidEntry({ isProjected: true }),
+      );
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: Projected entries cannot be split before they are matched to a bank transaction",
+      );
+    });
+
+    it("rejects an entry that is already part of a split", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(
+        mockPlaidEntry({ splitGroupId: "existing-group" }),
+      );
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: This transaction is already part of a split",
+      );
+    });
+
+    it("rejects balance entries", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue(
+        mockPlaidEntry({ isBalanceEntry: true }),
+      );
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: Balance entries cannot be split",
+      );
+    });
+
+    it("rejects when the user has no permission for the register", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+        parts: [{ amount: -40 }, { amount: -11.95 }],
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockRejectedValue(
+        new Error("not found"),
+      );
+
+      await expect(registerEntrySplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: User does not have permission to split entry",
+      );
+    });
+  });
+
+  describe("POST /api/register-entry-unsplit", () => {
+    let registerEntryUnsplitHandler: any;
+
+    beforeEach(async () => {
+      const module = await import("../register-entry-unsplit.post");
+      registerEntryUnsplitHandler = module.default;
+    });
+
+    function mockGroupMembers() {
+      const parent = {
+        id: "entry-plaid",
+        accountRegisterId: 1,
+        description: "AT&T Wireless",
+        amount: -40,
+        plaidId: "txn-1",
+        plaidJson: { amount: 51.95, date: "2024-01-15" },
+        splitGroupId: "split-group-1",
+        createdAt: new Date("2024-01-15T00:00:00.000Z"),
+        register: { accountId: "account-123", type: { isCredit: false } },
+      };
+      const child = {
+        id: "entry-child",
+        accountRegisterId: 1,
+        description: "Insurance line",
+        amount: -11.95,
+        plaidId: null,
+        splitGroupId: "split-group-1",
+        createdAt: new Date("2024-01-15T00:00:00.000Z"),
+        register: { accountId: "account-123", type: { isCredit: false } },
+      };
+      return { parent, child, members: [parent, child] };
+    }
+
+    it("restores the original amount and date from the stored Plaid payload", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-child",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+      const { addRecalculateJob } = await import(
+        "~/server/clients/queuesClient"
+      );
+      const { registerEntrySchema } = await import("~/schema/zod");
+
+      const { members } = mockGroupMembers();
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue({
+        id: "entry-child",
+        splitGroupId: "split-group-1",
+      });
+      prisma.registerEntry.findMany.mockResolvedValue(members);
+      prisma.$transaction.mockImplementation(async (cb: any) => cb(prisma));
+      prisma.registerEntry.update.mockResolvedValue({
+        ...members[0],
+        amount: -51.95,
+        splitGroupId: null,
+      });
+      (registerEntrySchema.parse as any).mockImplementation((v: unknown) => v);
+
+      const result = await registerEntryUnsplitHandler(mockEvent);
+
+      expect(prisma.registerEntry.deleteMany).toHaveBeenCalledWith({
+        where: { id: { in: ["entry-child"] } },
+      });
+      expect(prisma.registerEntry.update).toHaveBeenCalledWith({
+        where: { id: "entry-plaid" },
+        data: expect.objectContaining({
+          amount: -51.95,
+          createdAt: new Date("2024-01-15"),
+          amountLocked: false,
+          splitGroupId: null,
+          hasBalanceReCalc: true,
+          // plaidJson / description / category stay untouched
+        }),
+      });
+      expect(addRecalculateJob).toHaveBeenCalledWith({
+        accountId: "account-123",
+      });
+      expect(result.removedEntryIds).toEqual(["entry-child"]);
+    });
+
+    it("restores a credit-account parent with the original Plaid sign", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+      const { registerEntrySchema } = await import("~/schema/zod");
+
+      const { members } = mockGroupMembers();
+      members[0].register.type.isCredit = true;
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue({
+        id: "entry-plaid",
+        splitGroupId: "split-group-1",
+      });
+      prisma.registerEntry.findMany.mockResolvedValue(members);
+      prisma.$transaction.mockImplementation(async (cb: any) => cb(prisma));
+      prisma.registerEntry.update.mockResolvedValue(members[0]);
+      (registerEntrySchema.parse as any).mockImplementation((v: unknown) => v);
+
+      await registerEntryUnsplitHandler(mockEvent);
+
+      expect(prisma.registerEntry.update).toHaveBeenCalledWith({
+        where: { id: "entry-plaid" },
+        data: expect.objectContaining({
+          amount: 51.95,
+        }),
+      });
+    });
+
+    it("rejects an entry that is not part of a split", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue({
+        id: "entry-plaid",
+        splitGroupId: null,
+      });
+
+      await expect(registerEntryUnsplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: This transaction is not part of a split",
+      );
+    });
+
+    it("rejects when no group member carries the Plaid transaction", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      const { members } = mockGroupMembers();
+      members[0].plaidId = null;
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue({
+        id: "entry-plaid",
+        splitGroupId: "split-group-1",
+      });
+      prisma.registerEntry.findMany.mockResolvedValue(members);
+
+      await expect(registerEntryUnsplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: The Plaid transaction for this split is gone; the split cannot be undone automatically",
+      );
+    });
+
+    it("rejects when the stored Plaid payload is missing the amount", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      const { members } = mockGroupMembers();
+      members[0].plaidJson = { date: "2024-01-15" };
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockResolvedValue({
+        id: "entry-plaid",
+        splitGroupId: "split-group-1",
+      });
+      prisma.registerEntry.findMany.mockResolvedValue(members);
+
+      await expect(registerEntryUnsplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: Stored Plaid data is missing; cannot restore the original amount",
+      );
+    });
+
+    it("rejects when the user has no permission for the register", async () => {
+      const mockEvent = {};
+      (globalThis as any).readBody.mockResolvedValue({
+        accountRegisterId: 1,
+        entryId: "entry-plaid",
+      });
+
+      const { getUser } = await import("~/server/lib/getUser");
+      const { prisma } = await import("~/server/clients/prismaClient");
+
+      getUser.mockReturnValue({ userId: 123 });
+      prisma.registerEntry.findFirstOrThrow.mockRejectedValue(
+        new Error("not found"),
+      );
+
+      await expect(registerEntryUnsplitHandler(mockEvent)).rejects.toThrow(
+        "HTTP 400: User does not have permission to unsplit entry",
       );
     });
   });

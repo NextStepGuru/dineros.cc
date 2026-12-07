@@ -2097,6 +2097,10 @@ const toolbarOverflowItems = computed(() => {
                     @click="handleTableClick(entry)"
                     @keydown.enter.prevent="handleTableClick(entry)"
                     @keydown.space.prevent="handleTableClick(entry)") {{ entry.description }}
+                  span(
+                    v-if="entry.splitGroupId"
+                    class="shrink-0 text-10px leading-none px-1.5 py-0.5 rounded-sm border border-default text-muted whitespace-nowrap"
+                  ) Split
                   template(v-if="isPlaidImportAwaitingReview(entry)")
                     UTooltip(
                       text="Create a recurring rule from this import and link this row to it."

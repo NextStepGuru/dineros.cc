@@ -79,6 +79,7 @@ describe("TransactionMatchingService", () => {
           },
           plaidId: null,
           isBalanceEntry: false,
+          splitGroupId: null,
         },
       });
     });
@@ -239,6 +240,7 @@ describe("TransactionMatchingService", () => {
           },
           plaidId: null,
           isBalanceEntry: false,
+          splitGroupId: null,
         },
       });
     });
@@ -324,6 +326,7 @@ describe("TransactionMatchingService", () => {
           },
           plaidId: null,
           isBalanceEntry: false,
+          splitGroupId: null,
         },
       });
 
@@ -337,6 +340,7 @@ describe("TransactionMatchingService", () => {
           },
           plaidId: null,
           isBalanceEntry: false,
+          splitGroupId: null,
         },
       });
     });
@@ -382,6 +386,8 @@ describe("TransactionMatchingService", () => {
           plaidJson: JSON.parse(JSON.stringify(transaction)),
           isPending: false,
           amount: -100,
+          isProjected: false,
+          isMatched: true,
           hasBalanceReCalc: true,
           // description is preserved, not updated
         },
@@ -429,11 +435,144 @@ describe("TransactionMatchingService", () => {
           plaidJson: JSON.parse(JSON.stringify(transaction)),
           isPending: false,
           amount: -100,
+          isProjected: false,
+          isMatched: true,
           hasBalanceReCalc: true,
           // description is preserved, not updated
           createdAt: new Date("2024-01-01T00:00:00.000Z"),
         },
       });
+    });
+
+    it("should clear isProjected when a bank transaction claims a projected occurrence", async () => {
+      const transaction: Transaction = {
+        transaction_id: "test-id",
+        amount: 100,
+        name: "AT&T Wireless",
+        date: "2024-01-01",
+      } as Transaction;
+
+      const projectedOccurrence: RegisterEntry = {
+        id: "projected-occurrence-id",
+        amount: -100,
+        description: "AT&T Wireless",
+        isProjected: true,
+        isPending: false,
+        createdAt: new Date("2024-01-01T00:00:00.000Z"),
+      } as unknown as RegisterEntry;
+
+      const updatedEntry = {
+        ...projectedOccurrence,
+        plaidId: "test-id",
+        isProjected: false,
+        isMatched: true,
+      } as RegisterEntry;
+
+      mockDb.registerEntry.update.mockResolvedValue(updatedEntry);
+
+      const accountType = { isCredit: false } as AccountType;
+
+      const result = await transactionMatchingService.updateExistingTransaction(
+        projectedOccurrence as any,
+        transaction,
+        "reoccurrence",
+        accountType
+      );
+
+      expect(result.isProjected).toBe(false);
+      expect(mockDb.registerEntry.update).toHaveBeenCalledWith({
+        where: { id: "projected-occurrence-id" },
+        data: expect.objectContaining({
+          isProjected: false,
+          isMatched: true,
+          amount: -100,
+          createdAt: new Date("2024-01-01T00:00:00.000Z"),
+        }),
+      });
+    });
+
+    it("should not overwrite amount or date when the entry is amountLocked (user split)", async () => {
+      const transaction: Transaction = {
+        transaction_id: "test-id",
+        amount: 100,
+        name: "Updated Transaction Name",
+        date: "2024-01-01",
+      } as Transaction;
+
+      const splitParent: RegisterEntry = {
+        id: "split-parent-id",
+        amount: -40,
+        description: "Split part",
+        amountLocked: true,
+        splitGroupId: "split-group-1",
+        isPending: false,
+        createdAt: new Date("2023-12-31T00:00:00.000Z"),
+      } as unknown as RegisterEntry;
+
+      const updatedEntry = { ...splitParent, plaidId: "test-id" } as RegisterEntry;
+      mockDb.registerEntry.update.mockResolvedValue(updatedEntry);
+
+      const accountType = { isCredit: false } as AccountType;
+
+      const result = await transactionMatchingService.updateExistingTransaction(
+        splitParent as any,
+        transaction,
+        "fuzzy",
+        accountType
+      );
+
+      expect(result).toBe(updatedEntry);
+      const call = mockDb.registerEntry.update.mock.calls[0][0];
+      expect(call.data.amount).toBeUndefined();
+      expect(call.data.createdAt).toBeUndefined();
+      // Plaid bookkeeping fields still refresh
+      expect(call.data.plaidId).toBe("test-id");
+      expect(call.data.isPending).toBe(false);
+      expect(call.data.isProjected).toBe(false);
+      expect(call.data.isMatched).toBe(true);
+    });
+  });
+
+  describe("removePlaidTransactions", () => {
+    beforeEach(() => {
+      mockDb.registerEntry.deleteMany = vi.fn();
+    });
+
+    it("removes split parts along with their Plaid entry when the bank removes the transaction", async () => {
+      mockDb.registerEntry.findMany.mockResolvedValueOnce([
+        { splitGroupId: "group-1" },
+        { splitGroupId: null },
+      ]);
+      mockDb.registerEntry.deleteMany
+        .mockResolvedValueOnce({ count: 1 })
+        .mockResolvedValueOnce({ count: 2 });
+
+      const removed = await transactionMatchingService.removePlaidTransactions(
+        7,
+        ["tx-1"]
+      );
+
+      expect(removed).toBe(1);
+      expect(mockDb.registerEntry.deleteMany).toHaveBeenCalledTimes(2);
+      expect(mockDb.registerEntry.deleteMany).toHaveBeenNthCalledWith(1, {
+        where: { accountRegisterId: 7, plaidId: { in: ["tx-1"] } },
+      });
+      expect(mockDb.registerEntry.deleteMany).toHaveBeenNthCalledWith(2, {
+        where: { accountRegisterId: 7, splitGroupId: "group-1", plaidId: null },
+      });
+    });
+
+    it("does not cascade when removed rows are not part of a split", async () => {
+      mockDb.registerEntry.findMany.mockResolvedValueOnce([{ splitGroupId: null }]);
+      mockDb.registerEntry.deleteMany.mockResolvedValueOnce({ count: 1 });
+
+      const removed = await transactionMatchingService.removePlaidTransactions(
+        7,
+        ["tx-1"]
+      );
+
+      expect(removed).toBe(1);
+      expect(mockDb.registerEntry.deleteMany).toHaveBeenCalledTimes(1);
     });
   });
 
