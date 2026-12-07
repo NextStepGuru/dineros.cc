@@ -149,6 +149,10 @@ export type RegisterEntry = {
   isPending: boolean;
   isManualEntry?: boolean;
   isMatched?: boolean;
+  /** True when the user split the amount; the next Plaid sync will not overwrite it. */
+  amountLocked?: boolean;
+  /** Groups a Plaid entry with the parts it was split into. */
+  splitGroupId?: string | null;
   /** Set when the row is tied to a Plaid transaction (import or match). */
   plaidId?: string | null;
 };

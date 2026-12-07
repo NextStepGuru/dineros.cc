@@ -1,0 +1,40 @@
+---
+description: Split and unsplit of Plaid-matched register entries
+globs: app/server/api/register-entry-split.post.ts,app/server/api/register-entry-unsplit.post.ts,app/components/modals/EditRegisterEntry.vue,app/prisma/schema.prisma
+alwaysApply: false
+---
+
+# Register entry split / unsplit
+
+Splitting divides a **Plaid-matched** entry (`plaidId` set; not projected, not
+a balance entry, not already split) into parts that sum to its exact amount.
+
+- `POST /api/register-entry-split` applies `parts[0]` to the Plaid entry
+  itself and creates one entry per following part (same date, type, and
+  cleared/pending/reconciled state; `isManualEntry: true` so forecast cleanup
+  keeps them; `balance: 0` until the recalc job runs). All members share a
+  `splitGroupId`.
+- The Plaid entry gets `amountLocked: true` — `updateExistingTransaction`
+  then keeps `plaidId`/`plaidJson`/`isPending` fresh but never overwrites the
+  split `amount` or `createdAt` (see `plaid-sync.mdc`). Every part sets
+  `categoryLocked: true` / `categorySource: "user"` so AI recategorization
+  leaves it alone.
+- Parts must sum to the entry amount **exactly in cents** (`roundToCents` on
+  the sum too — float cents drift otherwise) with the same sign as the
+  transaction; the endpoint rejects sum mismatch, zero amounts, mixed signs,
+  and non-members (400).
+- **Unsplit** (`POST /api/register-entry-unsplit`, callable from any group
+  member) deletes the non-Plaid members and restores the parent's amount +
+  date from its stored `plaidJson` (register-sign flip per `type.isCredit`),
+  clearing `amountLocked`/`splitGroupId` and setting `hasBalanceReCalc`.
+  Rejects groups whose Plaid parent is gone and payloads without a numeric
+  stored amount (400).
+- Match candidate queries require `splitGroupId: null` so split parts never
+  absorb a different bank transaction; when Plaid reports the parent removed,
+  `removePlaidTransactions` deletes the group's remaining parts.
+- UI: Edit modal "Split" tab (Plaid-matched actual entries only) + "Unsplit"
+  footer action on any split member; register rows show a small "Split" chip
+  on `splitGroupId`. The modal treats a Plaid-matched row as an actual
+  transaction via `isFutureInstance = isProjected && !plaidId` — matched
+  occurrences get editable fields and Clear/Apply/Delete, never
+  "Skip this occurrence".

@@ -813,6 +813,8 @@ export const registerEntrySchema = z.object({
   isPending: z.boolean().default(false),
   isManualEntry: z.boolean().optional(),
   isMatched: z.boolean().optional(),
+  amountLocked: z.boolean().optional(),
+  splitGroupId: z.string().nullable().optional(),
   plaidId: z.string().nullable().optional(),
   plaidJson: z.any().nullable().optional(),
   createdAt: z.coerce.date().default(new Date()),
@@ -835,6 +837,33 @@ export const registerEntryMergeSchema = z.object({
 export const registerEntryUnmergeSchema = z.object({
   /** Audit record of the merge to undo. */
   mergeAuditId: z.string().min(1),
+});
+
+export const registerEntrySplitSchema = z.object({
+  accountRegisterId: z.coerce.number().min(1),
+  /** Plaid-matched entry to split. */
+  entryId: z.string().min(1),
+  /**
+   * Final parts the entry is divided into. The first part is applied to the
+   * Plaid-matched entry itself; each following part becomes its own entry.
+   */
+  parts: z
+    .array(
+      z.object({
+        amount: z.coerce.number().refine((n) => n !== 0, {
+          message: "Split amounts cannot be zero",
+        }),
+        description: z.string().trim().min(3).max(1500).optional(),
+        categoryId: z.string().nullable().optional(),
+      }),
+    )
+    .min(2, "A split needs at least two parts"),
+});
+
+export const registerEntryUnsplitSchema = z.object({
+  accountRegisterId: z.coerce.number().min(1),
+  /** Any member of the split group (parent or part). */
+  entryId: z.string().min(1),
 });
 
 export const registerEntryMergeAuditSchema = z.object({

@@ -532,6 +532,8 @@ model RegisterEntry {
   categoryId              String?  @map("category_id")
   categoryLocked          Boolean  @default(false) @map("category_locked")
   categorySource          String?  @map("category_source") @db.VarChar(32)
+  amountLocked            Boolean  @default(false) @map("amount_locked") // protects a user-split amount from being overwritten by the next Plaid sync
+  splitGroupId            String?  @map("split_group_id") @db.VarChar(64) /// links the Plaid entry a split was created from with its split parts
   memo                    String?  @db.VarChar(500)
   updatedAt               DateTime @default(now()) @updatedAt @map("updated_at")
 
@@ -546,6 +548,7 @@ model RegisterEntry {
 
   @@index([accountRegisterId, isBalanceEntry, isPending, updatedAt])
   @@index([accountRegisterId, isCleared, isProjected, isManualEntry])
+  @@index([splitGroupId])
   @@map("register_entry")
 }
 

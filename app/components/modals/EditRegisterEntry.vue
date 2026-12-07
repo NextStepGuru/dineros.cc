@@ -3,8 +3,10 @@ import type { FormSubmitEvent } from "@nuxt/ui";
 import {
   handleError,
   formatAccountRegisters,
+  formatCurrencyOptions,
 } from "~/lib/utils";
 import { buildSortedCategorySelectItems } from "~/lib/categorySelect";
+import { roundToCents } from "~/lib/bankers-rounding";
 import { registerEntrySchema } from "~/schema/zod";
 import type { RegisterEntry } from "~/types/types";
 
@@ -22,13 +24,20 @@ const state = reactive({
   isClearing: false,
   isSkipping: false,
   isApplying: false,
+  isSplitting: false,
+  isUnsplitting: false,
   showApplySelection: false,
   isTransferMode: false,
 });
 
 const isDisabled = computed(() => {
   return (
-    state.isSaving || state.isDeleting || state.isClearing || state.isSkipping
+    state.isSaving ||
+    state.isDeleting ||
+    state.isClearing ||
+    state.isSkipping ||
+    state.isSplitting ||
+    state.isUnsplitting
   );
 });
 
@@ -53,10 +62,17 @@ type RegisterEntryPlaidPayload = {
   isPending: boolean;
 };
 
-const modalTab = ref<"edit" | "plaid">("edit");
+const modalTab = ref<"edit" | "plaid" | "split">("edit");
 const plaidSyncLoading = ref(false);
 const plaidSyncData = ref<RegisterEntryPlaidPayload | null>(null);
 const plaidSyncFetchKey = ref<string | null>(null);
+
+type SplitPart = {
+  amount: number;
+  description: string;
+  categoryId: string | null;
+};
+const splitParts = ref<SplitPart[]>([]);
 
 const hasPlaidEntry = computed(() => {
   const id = formState.value.id;
@@ -85,6 +101,120 @@ function resetPlaidSyncPanel() {
   plaidSyncLoading.value = false;
   plaidSyncData.value = null;
   plaidSyncFetchKey.value = null;
+  splitParts.value = [];
+}
+
+const moneyFormatter = new Intl.NumberFormat("en-US", formatCurrencyOptions);
+
+function formatMoney(value: number) {
+  return moneyFormatter.format(value ?? 0);
+}
+
+/** Two even parts (banker's rounding); the last part absorbs the rounding remainder. */
+function initiateSplitParts() {
+  const total = roundToCents(formState.value.amount ?? 0);
+  const firstPart = roundToCents(total / 2);
+  splitParts.value = [
+    { amount: firstPart, description: "", categoryId: null },
+    { amount: roundToCents(total - firstPart), description: "", categoryId: null },
+  ];
+}
+
+function addSplitPart() {
+  splitParts.value.push({ amount: 0, description: "", categoryId: null });
+}
+
+function removeSplitPart(index: number) {
+  if (splitParts.value.length <= 2) return;
+  splitParts.value.splice(index, 1);
+}
+
+/** Amount not yet assigned to a part; the Split button needs this to be exactly 0. */
+const unallocatedAmount = computed(() => {
+  const total = roundToCents(formState.value.amount ?? 0);
+  const allocated = roundToCents(
+    splitParts.value.reduce((sum, part) => sum + (part.amount || 0), 0),
+  );
+  return roundToCents(total - allocated);
+});
+
+const canSubmitSplit = computed(
+  () =>
+    splitParts.value.length >= 2 &&
+    splitParts.value.every((part) => (part.amount || 0) !== 0) &&
+    unallocatedAmount.value === 0,
+);
+
+async function submitSplit() {
+  if (!canSubmitSplit.value) return;
+  state.isSplitting = true;
+  const response = await $api<{
+    parentEntry: RegisterEntry;
+    childEntries: RegisterEntry[];
+    message: string;
+  }>("/api/register-entry-split", {
+    method: "post",
+    body: {
+      accountRegisterId: formState.value.accountRegisterId,
+      entryId: formState.value.id,
+      parts: splitParts.value.map((part) => ({
+        amount: part.amount,
+        description: part.description.trim() ? part.description.trim() : undefined,
+        categoryId: part.categoryId,
+      })),
+    },
+    onRequestError: () => {
+      state.isSplitting = false;
+    },
+  }).catch((error) => handleError(error, toast));
+
+  state.isSplitting = false;
+  if (!response) {
+    toast.add({
+      color: "error",
+      description: "Failed to split transaction.",
+    });
+    return;
+  }
+
+  toast.add({
+    color: "success",
+    description: `Transaction split into ${response.childEntries.length + 1} entries.`,
+  });
+  resetPlaidSyncPanel();
+  await props.callback();
+  props.cancel();
+}
+
+async function unsplitEntry() {
+  state.isUnsplitting = true;
+  const response = await $api("/api/register-entry-unsplit", {
+    method: "post",
+    body: {
+      accountRegisterId: formState.value.accountRegisterId,
+      entryId: formState.value.id,
+    },
+    onRequestError: () => {
+      state.isUnsplitting = false;
+    },
+  }).catch((error) => handleError(error, toast));
+
+  state.isUnsplitting = false;
+  if (!response) {
+    toast.add({
+      color: "error",
+      description: "Failed to undo the split.",
+    });
+    return;
+  }
+
+  toast.add({
+    color: "success",
+    description: "Split undone; original amount restored.",
+  });
+  resetPlaidSyncPanel();
+  await props.callback();
+  props.cancel();
 }
 
 async function loadPlaidSyncIfNeeded() {
@@ -124,6 +254,16 @@ function selectPlaidTab() {
   void loadPlaidSyncIfNeeded();
 }
 
+function selectSplitTab() {
+  if (modalTab.value === "split") {
+    modalTab.value = "edit";
+    return;
+  }
+  // Re-seed the even 2-part prefill whenever the tab is opened.
+  initiateSplitParts();
+  modalTab.value = "split";
+}
+
 async function copyPlaidJson() {
   try {
     await navigator.clipboard.writeText(plaidJsonText.value);
@@ -145,6 +285,15 @@ const isNewEntry = computed(
 
 const { todayISOString } = useToday();
 
+/**
+ * A projected occurrence no bank transaction has claimed yet. Once a Plaid
+ * match (or manual apply) has made it actual, the row is a normal transaction:
+ * editable, with Clear / Apply / Delete instead of "Skip this occurrence".
+ */
+const isFutureInstance = computed(
+  () => formState.value.isProjected === true && !hasPlaidEntry.value,
+);
+
 /** Past recurrence rows: hide Skip Reoccurrence only (YYYY-MM-DD vs app "today"). */
 const hideRecurrencePastSkip = computed(() => {
   if (formState.value.reoccurrenceId == null) return false;
@@ -158,7 +307,7 @@ const showSkipReoccurrence = computed(
   () =>
     Boolean(formState.value.id) &&
     formState.value.reoccurrenceId != null &&
-    formState.value.isProjected === true &&
+    isFutureInstance.value &&
     !hideRecurrencePastSkip.value,
 );
 
@@ -166,8 +315,18 @@ const showSkipReoccurrence = computed(
 const showPostedEntryActions = computed(
   () =>
     Boolean(formState.value.id) &&
-    (!formState.value.isProjected || formState.value.isPending) &&
+    (!isFutureInstance.value || formState.value.isPending) &&
     !showSkipReoccurrence.value,
+);
+
+/** Split is only offered for saved, Plaid-matched, actual transactions. */
+const canSplitEntry = computed(
+  () => hasPlaidEntry.value && formState.value.isProjected !== true,
+);
+
+/** Any member of a split group (Plaid entry or part) can undo the whole split. */
+const showUnsplitAction = computed(
+  () => Boolean(formState.value.id) && Boolean(formState.value.splitGroupId),
 );
 
 watch(props, () => {
@@ -594,6 +753,66 @@ UModal(title="Edit Register Entry" description="Edit Register Entry" class="moda
           @click="selectPlaidTab"
           class="cursor-pointer"
         ) Plaid sync
+        UButton(
+          v-if="canSplitEntry"
+          size="sm"
+          :variant="modalTab === 'split' ? 'solid' : 'outline'"
+          @click="selectSplitTab"
+          class="cursor-pointer"
+        ) Split
+
+      // Split editor: divide the Plaid amount into parts that sum exactly
+      div(v-if="canSplitEntry && modalTab === 'split'" class="space-y-3")
+        p(class="text-xs frog-text-muted")
+          | Divide this transaction into parts that add up to its exact amount. The first part stays on the Plaid-matched entry; the rest become separate entries with the same date. Future Plaid syncs keep the bank transaction linked but will not overwrite the split amounts.
+
+        div(class="space-y-2")
+          div(v-for="(part, index) in splitParts" :key="index" class="flex flex-wrap gap-2 items-center")
+            span(class="text-xs frog-text-muted w-14 shrink-0") Part {{ index + 1 }}
+            UInputNumber(
+              v-model="part.amount"
+              :format-options="formatCurrencyOptions"
+              :step="0.01"
+              class="w-36")
+            UInput(
+              v-model="part.description"
+              type="text"
+              placeholder="Description (optional)"
+              class="flex-1 min-w-40")
+            USelectMenu(
+              v-model="part.categoryId"
+              :items="categorySelectItems"
+              value-key="value"
+              label-key="label"
+              :filter-fields="['label', 'name']"
+              placeholder="Same category"
+              class="w-44")
+
+        div(class="flex flex-wrap gap-2 items-center")
+          UButton(
+            size="sm"
+            variant="outline"
+            @click="addSplitPart"
+            class="cursor-pointer"
+          ) Add part
+          UButton(
+            v-if="splitParts.length > 2"
+            size="sm"
+            variant="ghost"
+            color="error"
+            @click="removeSplitPart(splitParts.length - 1)"
+            class="cursor-pointer"
+          ) Remove last
+          span(class="text-xs" :class="unallocatedAmount === 0 ? 'frog-text-muted' : 'text-error'")
+            | Unallocated: {{ formatMoney(unallocatedAmount) }}
+
+        UButton(
+          color="primary"
+          :loading="state.isSplitting"
+          :disabled="!canSubmitSplit"
+          @click="submitSplit"
+          class="cursor-pointer"
+        ) Split transaction
 
       // Plaid payload (lazy-loaded)
       div(v-if="hasPlaidEntry && modalTab === 'plaid'" class="space-y-3")
@@ -642,7 +861,7 @@ UModal(title="Edit Register Entry" description="Edit Register Entry" class="moda
             | The amount will be deducted from the current account and added to the destination account.
 
         UFormField(label="Description" name="description")
-          UInput(v-model="formState.description" type="text" id="description" class="w-full" :disabled="formState.isProjected")
+          UInput(v-model="formState.description" type="text" id="description" class="w-full" :disabled="isFutureInstance")
 
         UFormField(label="Category" name="categoryId")
           USelectMenu(
@@ -653,7 +872,7 @@ UModal(title="Edit Register Entry" description="Edit Register Entry" class="moda
             :filter-fields="['label', 'name']"
             placeholder="None"
             class="w-full"
-            :disabled="formState.isProjected")
+            :disabled="isFutureInstance")
 
         // Transfer destination and description (only in transfer mode for new entries)
         div(v-if="state.isTransferMode && isNewEntry" class="space-y-4")
@@ -685,9 +904,9 @@ UModal(title="Edit Register Entry" description="Edit Register Entry" class="moda
               :step="0.01"
               id="amount"
               class="w-full"
-              :disabled="formState.isProjected")
+              :disabled="isFutureInstance")
           UFormField(label="Entry At" name="createdAt" class="flex-1")
-            UInput(v-model="formState.createdAt" type="date" class="w-full" :disabled="formState.isProjected")
+            UInput(v-model="formState.createdAt" type="date" class="w-full" :disabled="isFutureInstance")
 
   template(#footer)
     // Apply Selection Footer
@@ -767,5 +986,14 @@ UModal(title="Edit Register Entry" description="Edit Register Entry" class="moda
             class="modal-action-button"
             v-if="showSkipReoccurrence"
           ) Skip this occurrence
+          UButton(
+            color="warning"
+            variant="outline"
+            @click="unsplitEntry"
+            :loading="state.isUnsplitting"
+            :disabled="isDisabled || isPlaidTabActive"
+            class="modal-action-button"
+            v-if="showUnsplitAction"
+          ) Unsplit
         UButton(@click="cancel" color="neutral" :disabled="isDisabled" class="modal-action-button") Close
 </template>

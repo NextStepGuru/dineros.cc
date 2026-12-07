@@ -186,6 +186,7 @@ class PlaidTransactionMatchAiService {
         accountRegisterId,
         plaidId: null,
         isBalanceEntry: false,
+        splitGroupId: null,
         createdAt: {
           gte: daysBefore,
           lte: daysAfter,
