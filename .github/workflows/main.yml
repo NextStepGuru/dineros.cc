@@ -1,4 +1,4 @@
-# Build and deploy only; deploy job waits for GKE rollouts and GET /health/ready on the public URL. PR checks (lint, test, build, pre-commit) run in .github/workflows/pr.yml; staging E2E + manual snapshot workflows are separate.
+# Build and deploy only; deploy jobs reconcile both production and staging on master pushes and wait for GKE rollouts + GET /health/ready. PR checks (lint, test, build, pre-commit) run in .github/workflows/pr.yml; staging E2E + manual snapshot workflows are separate.
 #
 # Container images: Docker Buildx on GitHub Actions, pushed to Google Container Registry (gcr.io/PROJECT/IMAGE), then GKE.
 #
@@ -103,3 +103,38 @@ jobs:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
       - name: Verify production rollout and public health
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/verify-dineros-gke-deploy.sh" production
+
+  DeployStaging:
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    name: Deploy Staging
+    timeout-minutes: 10
+    needs: [Build1, Build2]
+    concurrency:
+      group: gke-deploy-staging
+      cancel-in-progress: false
+    permissions:
+      contents: "read"
+      id-token: "write"
+    steps:
+      - uses: actions/checkout@v6
+      - id: "auth"
+        uses: "google-github-actions/auth@v3"
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: "Set up Cloud SDK"
+        uses: "google-github-actions/setup-gcloud@v3"
+      - id: "get-credentials"
+        uses: "google-github-actions/get-gke-credentials@v2"
+        with:
+          cluster_name: ${{ secrets.GKE_CLUSTER }}
+          location: ${{ secrets.GKE_LOCATION }}
+      - uses: ./.github/actions/deploy-dineros-gke
+        with:
+          profile: staging
+          image_tag: ${{ github.sha }}
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      - name: Verify staging rollout and public health
+        run: bash "${GITHUB_WORKSPACE}/.github/scripts/verify-dineros-gke-deploy.sh" staging
