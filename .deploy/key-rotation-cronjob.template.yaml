@@ -51,6 +51,9 @@ spec:
                       name: ${SECRET_APP}
                       key: INTERNAL_API_TOKEN
               resources:
+                # Runs only kubectl, jq, curl, and baked ./node_modules/.bin/cloak (~60Mi peak RSS);
+                # corepack/pnpm are disabled in the runtime image so 512Mi gives >6x headroom without
+                # masking a runaway package-manager install.
                 requests:
                   cpu: "50m"
                   memory: "128Mi"
