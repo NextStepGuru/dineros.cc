@@ -26,16 +26,14 @@ RUN pnpm prisma generate
 FROM node:24-alpine AS runner
 WORKDIR /repo/microservice
 ENV NODE_ENV=production
-# pnpm must not prompt when workspace prep touches node_modules (no TTY in K8s)
 ENV CI=true
+# Never enable corepack/pnpm at runtime: corepack's cache belongs to root, so appuser
+# would download latest pnpm and run an unfrozen workspace reinstall that OOMs the pod.
+ENV COREPACK_ENABLE_NETWORK=0
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 RUN addgroup --system --gid 1001 appgroup \
   && adduser --system --uid 1001 --ingroup appgroup appuser
-
-# Set up pnpm environment for runtime
-ENV PNPM_HOME=/pnpm
-ENV PATH=$PNPM_HOME:$PATH
-RUN corepack enable && corepack prepare pnpm@10.32.1 --activate
 
 # Copy workspace install and microservice sources from build stage
 COPY --from=build /repo/node_modules /repo/node_modules
@@ -44,9 +42,11 @@ COPY --from=build /repo/pnpm-workspace.yaml /repo/pnpm-workspace.yaml
 COPY --from=build /repo/microservice /repo/microservice
 
 # pnpm filter install does not place tsx on /repo/node_modules/.bin; resolve at image build.
+# Also verify baked prisma CLI is present so migrate-with-retry.js never falls back to npx.
 USER root
 RUN TSX_CLI="$(find /repo/node_modules/.pnpm -path '*/tsx@*/node_modules/tsx/dist/cli.mjs' 2>/dev/null | head -1)" \
   && test -n "$TSX_CLI" \
+  && test -x /repo/microservice/node_modules/.bin/prisma \
   && install -m 0755 /dev/stdin /usr/local/bin/run-microservice.sh <<EOF
 #!/bin/sh
 set -e
@@ -79,7 +79,8 @@ RUN curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin
   && rm -f /tmp/kubectl
 COPY microservice/scripts/k8s-rotate-db-key.sh /repo/microservice/scripts/k8s-rotate-db-key.sh
 RUN chmod 0555 /repo/microservice/scripts/k8s-rotate-db-key.sh \
-  && chown appuser:appgroup /repo/microservice/scripts/k8s-rotate-db-key.sh
+  && chown appuser:appgroup /repo/microservice/scripts/k8s-rotate-db-key.sh \
+  && test -x /repo/microservice/node_modules/.bin/cloak
 USER appuser
 
 # Default `docker build` target remains the main microservice image (duplicate final stage).

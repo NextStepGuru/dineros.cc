@@ -1,18 +1,34 @@
 #!/usr/bin/env node
 
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
+import { existsSync } from "fs";
+import { fileURLToPath } from "url";
 import { setTimeout } from "timers/promises";
 
 const MAX_RETRIES = 1;
 const RETRY_DELAY = 2000; // 2 seconds
 
+const PRISMA_BIN_CANDIDATES = [
+  fileURLToPath(new URL("./node_modules/.bin/prisma", import.meta.url)),
+  fileURLToPath(new URL("../node_modules/.bin/prisma", import.meta.url)),
+];
+
 async function runMigration() {
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
+      const prismaBin = PRISMA_BIN_CANDIDATES.find((candidate) =>
+        existsSync(candidate)
+      );
+      if (!prismaBin) {
+        throw new Error(
+          "Baked prisma CLI not found in node_modules/.bin (refusing runtime npx download)"
+        );
+      }
+
       console.log(
         `[Migration] Attempt ${attempt}/${MAX_RETRIES}: Running Prisma migration...`
       );
-      execSync("npx prisma migrate deploy", {
+      execFileSync(prismaBin, ["migrate", "deploy"], {
         stdio: "inherit",
         env: { ...process.env, FORCE_COLOR: "1" },
       });

@@ -179,6 +179,9 @@ jobs:
       - pre-commit-security
       - staging-build-main-site
       - staging-build-microservice
+    concurrency:
+      group: gke-deploy-staging
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
