@@ -1,0 +1,53 @@
+# Advisory AI review of PRs through the genai gateway (model "auto"), replacing
+# Cursor Bugbot (which pr.yml used to request via cursor-bugbot-request.yml).
+#
+# One LLM call classifies the diff (ai-risk:low/medium/high label + PR comment).
+# Strictly advisory: this check must never be made a required check, and the
+# script it runs never exits non-zero — a gateway outage, missing secret, or
+# fork PR (no repo secrets on fork/Dependabot runs) posts an
+# "AI Review — unavailable" comment, labels the PR ai-review-unavailable, and
+# exits 0 so PR Checks are unaffected.
+#
+# Gateway pattern (shared with other repos): base URL https://genai.communityop.com
+# (override with the AI_GATEWAY_URL repo variable), OpenAI-compatible route
+# POST <base>/v1/chat/completions, model "auto" (AI_REVIEW_MODEL repo variable
+# to override), auth via the AI_GATEWAY_SHARED_SECRET repo secret.
+name: AI Review
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+# One review per PR: a new push cancels the stale run's review.
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    name: Advisory AI risk review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.pull_request.draft == false
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Review PR via genai gateway (auto)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AI_GATEWAY_SHARED_SECRET: ${{ secrets.AI_GATEWAY_SHARED_SECRET }}
+          AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
+          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+        run: node scripts/ci/ai-pr-review.mjs
